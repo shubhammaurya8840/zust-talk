@@ -77,6 +77,9 @@ model User {
   nearbyInvisibleMode    Boolean  @default(false)
   isActive               Boolean  @default(true)
   isVerified             Boolean  @default(false)
+  e2eePublicKey          String?
+  e2eeKeyVersion         Int      @default(1)
+  e2eeEncryptedBackup    String?
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
   devices                Device[]
@@ -134,22 +137,25 @@ model Device {
 }
 
 model Conversation {
-  id        String   @id @default(uuid())
-  type      ConversationType
-  title     String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  members   ConversationMember[]
-  messages  Message[]
-  polls     Poll[]
+  id             String   @id @default(uuid())
+  type           ConversationType
+  title          String?
+  e2eeKeyVersion Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  members        ConversationMember[]
+  messages       Message[]
+  polls          Poll[]
 }
 
 model ConversationMember {
-  id             String   @id @default(uuid())
-  conversationId String
-  userId         String
-  role           MemberRole @default(MEMBER)
-  joinedAt       DateTime @default(now())
+  id                String   @id @default(uuid())
+  conversationId    String
+  userId            String
+  role              MemberRole @default(MEMBER)
+  encryptedGroupKey String?
+  groupKeyVersion   Int      @default(0)
+  joinedAt          DateTime @default(now())
   lastReadAt     DateTime?
   archivedAt     DateTime?
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)

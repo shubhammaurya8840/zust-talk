@@ -6,6 +6,7 @@ interface ForwardModalProps {
   isOpen: boolean;
   onClose: () => void;
   message: Message | null;
+  previewText?: string | null;
   conversations: Conversation[];
   onForward: (targetConversationId: string, messageText?: string) => Promise<void>;
 }
@@ -14,6 +15,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
   isOpen,
   onClose,
   message,
+  previewText,
   conversations,
   onForward,
 }) => {
@@ -22,11 +24,13 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
 
   if (!isOpen || !message) return null;
 
+  const effectiveText = previewText || message.body || "";
+
   const handleSendForward = async () => {
     if (!selectedId) return;
     try {
       setLoading(true);
-      await onForward(selectedId, message.body || "[Forwarded attachment]");
+      await onForward(selectedId, effectiveText || "[Forwarded attachment]");
       onClose();
     } catch {
       alert("Failed to forward message");
@@ -59,7 +63,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
         </div>
 
         <div className="p-3 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 italic truncate">
-          "{message.body || "Attachment"}"
+          "{effectiveText || "Attachment"}"
         </div>
 
         <div className="p-3 overflow-y-auto flex-1 space-y-1">

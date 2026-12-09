@@ -9,7 +9,20 @@ import { HttpError } from "../../utils/http-error";
 
 const router = Router();
 const uploadRoot = path.resolve(process.cwd(), "uploads");
-const allowed = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "application/pdf", "text/plain", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm"]);
+const allowed = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "video/mp4",
+  "application/pdf",
+  "text/plain",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/webm",
+  "application/octet-stream",
+]);
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     fs.mkdirSync(uploadRoot, { recursive: true });

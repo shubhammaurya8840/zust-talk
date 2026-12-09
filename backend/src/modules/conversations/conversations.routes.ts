@@ -17,4 +17,22 @@ router.post("/group", validateBody(z.object({ title: z.string().min(1).max(80), 
 router.get("/:conversationId/members", asyncHandler(controller.members));
 router.post("/:conversationId/members", validateBody(z.object({ userId: z.string().uuid() })), asyncHandler(controller.addMember));
 router.delete("/:conversationId/members/:userId", asyncHandler(controller.removeMember));
+router.post(
+  "/:conversationId/e2ee/group-keys",
+  validateBody(
+    z.object({
+      keyVersion: z.number().int().positive(),
+      envelopes: z
+        .array(
+          z.object({
+            userId: z.string().uuid(),
+            encryptedGroupKey: z.string().min(10).max(8000),
+          })
+        )
+        .min(1)
+        .max(150),
+    })
+  ),
+  asyncHandler(controller.setGroupKeys)
+);
 export default router;

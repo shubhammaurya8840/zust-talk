@@ -1,19 +1,30 @@
 import React, { useState, useEffect } from "react";
 import { useAuth } from "../context/AuthContext";
+import { useE2ee } from "../context/E2eeContext";
 import { api } from "../api/client";
 import { SocialLinks } from "../types";
 import { AVATAR_PRESETS, UserAvatar } from "../utils/avatars";
 import { TARGET_LANGUAGES } from "../utils/translate";
-import { X, User, Check, Edit2, RotateCcw, Lock, Languages, Link2, Mail, ShieldCheck, AlertCircle } from "lucide-react";
+import { X, User, Check, Edit2, RotateCcw, Lock, Languages, Link2, Mail, ShieldCheck, AlertCircle, KeyRound, Fingerprint, RefreshCw } from "lucide-react";
 
 interface ProfileModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialTab?: "PROFILE" | "PASSWORD" | "E2EE";
 }
 
-export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) => {
+export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose, initialTab = "PROFILE" }) => {
   const { user, updateUser } = useAuth();
-  const [tab, setTab] = useState<"PROFILE" | "PASSWORD">("PROFILE");
+  const {
+    myKeys,
+    fingerprint,
+    hasBackup,
+    needsBackupRestore,
+    createPinBackup,
+    restoreFromPinBackup,
+    generateFreshDeviceKeys,
+  } = useE2ee();
+  const [tab, setTab] = useState<"PROFILE" | "PASSWORD" | "E2EE">(initialTab);
 
   // Profile fields
   const [displayName, setDisplayName] = useState(user?.displayName || "");
@@ -39,9 +50,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // E2EE Recovery PIN & Backup state
+  const [backupPin, setBackupPin] = useState("");
+  const [restorePin, setRestorePin] = useState("");
+  const [e2eeLoading, setE2eeLoading] = useState(false);
+
   useEffect(() => {
     if (isOpen && user) {
-      setTab("PROFILE");
+      setTab(initialTab);
       setDisplayName(user.displayName || "");
       setBio(user.bio || "");
       setAvatarUrl(user.avatarUrl || null);
@@ -55,12 +71,61 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
       setCurrentPassword("");
       setNewPassword("");
       setConfirmNewPassword("");
+      setBackupPin("");
+      setRestorePin("");
       setError(null);
       setSuccess(null);
     }
-  }, [isOpen, user]);
+  }, [isOpen, user, initialTab]);
 
   if (!isOpen || !user) return null;
+
+  const handleSaveBackupPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+    try {
+      setE2eeLoading(true);
+      await createPinBackup(backupPin);
+      setBackupPin("");
+      setSuccess("Encrypted private key backup saved with your Recovery PIN!");
+    } catch (err: any) {
+      setError(err.message || "Failed to save key backup.");
+    } finally {
+      setE2eeLoading(false);
+    }
+  };
+
+  const handleRestoreBackupPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+    try {
+      setE2eeLoading(true);
+      await restoreFromPinBackup(restorePin);
+      setRestorePin("");
+      setSuccess("Encryption keys unlocked & restored! Your encrypted chats are now readable.");
+    } catch (err: any) {
+      setError(err.message || "Incorrect Recovery PIN or backup unavailable.");
+    } finally {
+      setE2eeLoading(false);
+    }
+  };
+
+  const handleGenerateFreshKeys = async () => {
+    if (!confirm("Generate a brand-new E2EE keypair for this device? Messages encrypted with an old key require your old backup PIN.")) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      setE2eeLoading(true);
+      await generateFreshDeviceKeys();
+      setSuccess("New E2EE device keypair activated & synced.");
+    } catch (err: any) {
+      setError(err.message || "Failed to generate E2EE keys.");
+    } finally {
+      setE2eeLoading(false);
+    }
+  };
 
   const handleSendEmailOtp = async () => {
     setError(null);
@@ -207,6 +272,22 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
             >
               <Lock className="w-3.5 h-3.5" />
               <span>Password</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("E2EE");
+                setError(null);
+                setSuccess(null);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                tab === "E2EE"
+                  ? "bg-emerald-600 text-white shadow-sm"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>E2EE Keys</span>
             </button>
           </div>
           <button
@@ -506,7 +587,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
                 </button>
               </div>
             </form>
-          ) : (
+          ) : tab === "PASSWORD" ? (
             /* Change Password Tab */
             <form onSubmit={handleChangePassword} className="space-y-4 py-2">
               <div>
@@ -556,6 +637,118 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
                 {loading ? "Updating..." : "Update Password"}
               </button>
             </form>
+          ) : (
+            /* E2EE Keys & Encrypted Backup PIN Tab */
+            <div className="space-y-4 py-1">
+              <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center space-x-1.5">
+                    <ShieldCheck className={`w-4 h-4 ${myKeys ? "text-emerald-600" : "text-amber-500"}`} />
+                    <span>{myKeys ? "E2EE Active on This Device" : "Key Restore Required"}</span>
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                    v{myKeys?.keyVersion || user.e2eeKeyVersion || 1}
+                  </span>
+                </div>
+                {fingerprint ? (
+                  <div className="pt-1">
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center space-x-1">
+                      <Fingerprint className="w-3 h-3 text-emerald-600" />
+                      <span>Device Key Fingerprint</span>
+                    </span>
+                    <p className="font-mono text-xs font-bold text-slate-700 dark:text-slate-200 mt-0.5">
+                      {fingerprint}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                    You signed in on a new browser or cleared storage. Enter your Recovery PIN below to unlock old encrypted messages.
+                  </p>
+                )}
+              </div>
+
+              {(needsBackupRestore || hasBackup) && (
+                <form
+                  onSubmit={handleRestoreBackupPin}
+                  className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-2.5"
+                >
+                  <div className="flex items-center space-x-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
+                    <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Unlock Keys from Cloud Backup</span>
+                  </div>
+                  <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80 leading-relaxed">
+                    Enter your Recovery PIN to decrypt your saved private key on this browser (PIN never leaves your device).
+                  </p>
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="password"
+                      value={restorePin}
+                      onChange={(e) => setRestorePin(e.target.value)}
+                      placeholder="Enter Recovery PIN"
+                      className="flex-1 min-w-0 px-3 py-2 text-xs rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={e2eeLoading || restorePin.trim().length < 4}
+                      className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 disabled:opacity-50"
+                    >
+                      {e2eeLoading ? "Unlocking..." : "Restore"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {myKeys && (
+                <form
+                  onSubmit={handleSaveBackupPin}
+                  className="p-3.5 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center space-x-1.5">
+                      <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>{hasBackup ? "Update Encrypted PIN Backup" : "Create Encrypted PIN Backup"}</span>
+                    </span>
+                    {hasBackup && (
+                      <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                        Backed up ✓
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Protects your E2EE private key with PBKDF2 + AES-256-GCM so you can recover encrypted chats if you switch phones.
+                  </p>
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="password"
+                      value={backupPin}
+                      onChange={(e) => setBackupPin(e.target.value)}
+                      placeholder="Set 4+ char Recovery PIN"
+                      className="flex-1 min-w-0 px-3 py-2 text-xs rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={e2eeLoading || backupPin.trim().length < 4}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 disabled:opacity-50"
+                    >
+                      {e2eeLoading ? "Saving..." : "Save Backup"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="pt-1 flex items-center justify-between border-t border-slate-100 dark:border-slate-800">
+                <span className="text-[11px] text-slate-400">Need new keys on this device?</span>
+                <button
+                  type="button"
+                  onClick={handleGenerateFreshKeys}
+                  disabled={e2eeLoading}
+                  className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline flex items-center space-x-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Reset Device Keys</span>
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>

@@ -18,6 +18,9 @@ export interface User {
   primaryLanguage?: string;
   socialLinks?: SocialLinks | null;
   isVerified?: boolean;
+  e2eePublicKey?: string | null;
+  e2eeKeyVersion?: number;
+  hasE2eeBackup?: boolean;
   lastSeenAt?: string | null;
   isOnline?: boolean;
   createdAt?: string;
@@ -96,6 +99,8 @@ export interface ConversationMember {
   conversationId: string;
   userId: string;
   role: 'MEMBER' | 'ADMIN' | 'OWNER';
+  encryptedGroupKey?: string | null;
+  groupKeyVersion?: number;
   joinedAt: string;
   lastReadAt?: string | null;
   archivedAt?: string | null;
@@ -106,6 +111,7 @@ export interface Conversation {
   id: string;
   type: 'DIRECT' | 'GROUP';
   title?: string | null;
+  e2eeKeyVersion?: number;
   createdAt: string;
   updatedAt: string;
   members: ConversationMember[];

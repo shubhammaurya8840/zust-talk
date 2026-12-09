@@ -151,7 +151,12 @@ export async function edit(req: Request, res: Response) {
   if (!message) throw new HttpError(404, "Message not found");
   if (message.senderId !== req.auth!.userId) throw new HttpError(403, "You can only edit your own messages");
   if (message.deletedAt) throw new HttpError(400, "Deleted messages cannot be edited");
-  const updated = await prisma.message.update({ where: { id: message.id }, data: { body: req.body.body, editedAt: new Date() } });
+  const nextCiphertext = req.body.ciphertext ? String(req.body.ciphertext) : null;
+  const nextBody = nextCiphertext ? null : String(req.body.body || "");
+  const updated = await prisma.message.update({
+    where: { id: message.id },
+    data: { body: nextBody, ciphertext: nextCiphertext, editedAt: new Date() },
+  });
   if (io) io.to(`conversation:${message.conversationId}`).emit("message:updated", updated);
   res.json({ success: true, message: updated });
 }

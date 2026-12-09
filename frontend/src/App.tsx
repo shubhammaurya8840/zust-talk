@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "./context/AuthContext";
 import { useSocket } from "./context/SocketContext";
+import { useE2ee } from "./context/E2eeContext";
 import { api } from "./api/client";
 import { Conversation, Message, User } from "./types";
 import { Language, translations } from "./utils/i18n";
@@ -31,6 +32,7 @@ const CONV_CACHE_KEY = "zust_cached_conversations";
 export const AppContent: React.FC = () => {
   const { user, loading } = useAuth();
   const { socket, syncPresence, updatePresenceBulk } = useSocket();
+  const { decryptSingleMessage, fingerprint } = useE2ee();
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     try {
       const cached = localStorage.getItem(CONV_CACHE_KEY);
@@ -46,6 +48,7 @@ export const AppContent: React.FC = () => {
   // Modals & Call state
   const [isNewChatOpen, setIsNewChatOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [profileInitialTab, setProfileInitialTab] = useState<"PROFILE" | "PASSWORD" | "E2EE">("PROFILE");
   const [viewingUser, setViewingUser] = useState<User | null>(null);
   const [isGroupInfoOpen, setIsGroupInfoOpen] = useState(false);
   const [isInviteOpen, setIsInviteOpen] = useState(false);
@@ -212,7 +215,7 @@ export const AppContent: React.FC = () => {
       loadConversations();
     };
 
-    const handleNewMessageNotif = (msg: Message) => {
+    const handleNewMessageNotif = async (msg: Message) => {
       loadConversations();
       if (msg.senderId === user.id) return;
 
@@ -223,13 +226,19 @@ export const AppContent: React.FC = () => {
 
       if (!isViewingThisChat) {
         const senderName = msg.sender?.displayName || msg.sender?.username || "New Message";
+        let previewText = msg.body || "";
+        if (msg.ciphertext && !previewText) {
+          const matchedConv = conversations.find((c) => c.id === msg.conversationId);
+          const dec = await decryptSingleMessage(msg, matchedConv).catch(() => null);
+          previewText = dec?.decrypted && dec.text ? `🔒 ${dec.text}` : "🔒 New encrypted message";
+        }
         const preview = msg.isViewOnce
           ? "📷 Sent a view-once photo"
           : msg.type === "VOICE"
           ? "🎤 Sent a voice message"
           : msg.type === "IMAGE"
           ? "📷 Sent a photo"
-          : msg.body || "Sent a message";
+          : previewText || "Sent a message";
 
         playSoftNotificationTone();
         showAppNotification({
@@ -562,7 +571,14 @@ export const AppContent: React.FC = () => {
             setIsGroupInfoOpen(false);
           }}
           onNewChat={() => setIsNewChatOpen(true)}
-          onOpenProfile={() => setIsProfileOpen(true)}
+          onOpenProfile={() => {
+            setProfileInitialTab("PROFILE");
+            setIsProfileOpen(true);
+          }}
+          onOpenBackupRestore={() => {
+            setProfileInitialTab("E2EE");
+            setIsProfileOpen(true);
+          }}
           onOpenInvite={() => setIsInviteOpen(true)}
           onOpenSecurity={() => setIsAccountSecurityOpen(true)}
           onOpenRadar={() => {
@@ -645,6 +661,10 @@ export const AppContent: React.FC = () => {
             onStartGroupCall={handleStartGroupCall}
             onViewProfile={(u) => setViewingUser(u)}
             onToggleArchive={handleToggleArchive}
+            onOpenSecuritySettings={() => {
+              setProfileInitialTab("E2EE");
+              setIsProfileOpen(true);
+            }}
             lang={lang}
           />
         ) : (
@@ -727,7 +747,11 @@ export const AppContent: React.FC = () => {
         }}
       />
 
-      <ProfileModal isOpen={isProfileOpen} onClose={() => setIsProfileOpen(false)} />
+      <ProfileModal
+        isOpen={isProfileOpen}
+        onClose={() => setIsProfileOpen(false)}
+        initialTab={profileInitialTab}
+      />
 
       <UserProfileModal
         isOpen={Boolean(viewingUser)}
@@ -753,6 +777,14 @@ export const AppContent: React.FC = () => {
         isOpen={isAccountSecurityOpen}
         onClose={() => setIsAccountSecurityOpen(false)}
         peerName={user.displayName || user.username}
+        isActive={Boolean(fingerprint)}
+        myFingerprint={fingerprint || undefined}
+        safetyNumber={fingerprint || "Device E2EE active once keys initialize"}
+        statusLabel={fingerprint ? "Device Identity Key Registered" : "Initializing E2EE Key"}
+        onOpenSecuritySettings={() => {
+          setProfileInitialTab("E2EE");
+          setIsProfileOpen(true);
+        }}
       />
 
       {activeCall && user && (

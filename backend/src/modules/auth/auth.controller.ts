@@ -214,6 +214,9 @@ export async function register(req: Request, res: Response) {
       primaryLanguage: user.primaryLanguage,
       socialLinks: user.socialLinks,
       isVerified: user.isVerified,
+      e2eePublicKey: user.e2eePublicKey,
+      e2eeKeyVersion: user.e2eeKeyVersion,
+      hasE2eeBackup: Boolean(user.e2eeEncryptedBackup),
     },
     ...tokens,
   });
@@ -274,6 +277,9 @@ export async function login(req: Request, res: Response) {
       primaryLanguage: user.primaryLanguage,
       socialLinks: user.socialLinks,
       isVerified: user.isVerified,
+      e2eePublicKey: user.e2eePublicKey,
+      e2eeKeyVersion: user.e2eeKeyVersion,
+      hasE2eeBackup: Boolean(user.e2eeEncryptedBackup),
     },
     ...tokens,
   });
@@ -492,9 +498,19 @@ export async function me(req: Request, res: Response) {
       primaryLanguage: true,
       socialLinks: true,
       isVerified: true,
+      e2eePublicKey: true,
+      e2eeKeyVersion: true,
+      e2eeEncryptedBackup: true,
       createdAt: true,
     },
   });
   if (!user) throw new HttpError(404, "User not found");
-  res.json({ success: true, user });
+  const { e2eeEncryptedBackup, ...rest } = user;
+  res.json({
+    success: true,
+    user: {
+      ...rest,
+      hasE2eeBackup: Boolean(e2eeEncryptedBackup),
+    },
+  });
 }

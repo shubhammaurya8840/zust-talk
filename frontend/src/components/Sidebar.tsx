@@ -1,7 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Conversation, User } from "../types";
 import { useAuth } from "../context/AuthContext";
 import { useSocket } from "../context/SocketContext";
+import { useE2ee } from "../context/E2eeContext";
 import { Language, translations } from "../utils/i18n";
 import { UserAvatar } from "../utils/avatars";
 import {
@@ -28,6 +29,7 @@ interface SidebarProps {
   onSelect: (id: string) => void;
   onNewChat: () => void;
   onOpenProfile: () => void;
+  onOpenBackupRestore?: () => void;
   onOpenInvite: () => void;
   onOpenSecurity?: () => void;
   onOpenRadar?: () => void;
@@ -49,6 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelect,
   onNewChat,
   onOpenProfile,
+  onOpenBackupRestore,
   onOpenInvite,
   onOpenSecurity,
   onOpenRadar,
@@ -65,11 +68,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { user, logout } = useAuth();
   const { presenceMap, isConnected } = useSocket();
+  const { myKeys, needsBackupRestore, decryptMessageList, getCachedMessage, cacheVersion } = useE2ee();
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"ALL" | "DIRECT" | "GROUP" | "ARCHIVED">("ALL");
   const [menuOpen, setMenuOpen] = useState(false);
 
   const t = translations[lang];
+
+  useEffect(() => {
+    conversations.forEach((c) => {
+      const lm = c.messages?.[0];
+      if (lm?.ciphertext) {
+        decryptMessageList([lm], c);
+      }
+    });
+  }, [conversations, myKeys, cacheVersion, decryptMessageList]);
 
   const getConversationTitle = (c: Conversation): string => {
     if (c.type === "GROUP") return c.title || t.groups;
@@ -256,6 +269,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
+      {/* New Device Recovery PIN Banner */}
+      {needsBackupRestore && onOpenBackupRestore && (
+        <div className="shrink-0 px-3 py-2 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200/80 dark:border-amber-900 flex items-center justify-between gap-2">
+          <div className="flex items-center space-x-2 text-[11px] text-amber-800 dark:text-amber-200 font-semibold min-w-0">
+            <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span className="truncate">Restore E2EE chats with Recovery PIN</span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenBackupRestore}
+            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0"
+          >
+            Unlock
+          </button>
+        </div>
+      )}
+
       {/* Compact Chrome Notification Opt-In Banner */}
       {notificationPermission === "default" && onRequestNotifications && (
         <div className="shrink-0 px-3 py-2 bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200/70 dark:border-emerald-900 flex items-center justify-between gap-2">
@@ -417,13 +447,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       />
                     )}
                     <span className="truncate">
-                      {lastMsg?.deletedAt
-                        ? "This message was deleted"
-                        : lastMsg?.isViewOnce
-                        ? "📷 View once photo"
-                        : lastMsg?.type === "POLL"
-                        ? lastMsg.body || "📊 Poll"
-                        : lastMsg?.body || (lastMsg?.attachments?.length ? "Shared an attachment" : "Tap to start chatting")}
+                      {(() => {
+                        if (!lastMsg) return "Tap to start chatting";
+                        if (lastMsg.deletedAt) return "This message was deleted";
+                        if (lastMsg.isViewOnce) return "📷 View once photo";
+                        if (lastMsg.type === "POLL") return lastMsg.body || "📊 Poll";
+                        if (lastMsg.ciphertext) {
+                          const dec = getCachedMessage(lastMsg);
+                          if (dec?.decrypted) {
+                            if (dec.text) return `🔒 ${dec.text}`;
+                            if (dec.files?.length) {
+                              return lastMsg.type === "VOICE"
+                                ? "🔒 🎤 Voice message"
+                                : lastMsg.type === "IMAGE"
+                                ? "🔒 📷 Photo"
+                                : "🔒 Encrypted attachment";
+                            }
+                          }
+                          return dec?.locked ? "🔒 Encrypted message (PIN required)" : "🔒 Decrypting message...";
+                        }
+                        return lastMsg.body || (lastMsg.attachments?.length ? "Shared an attachment" : "Tap to start chatting");
+                      })()}
                     </span>
                   </div>
                 </div>

@@ -2,14 +2,17 @@ import React, { useState, useEffect, useRef } from "react";
 import { Conversation, Message, User } from "../types";
 import { useAuth } from "../context/AuthContext";
 import { useSocket } from "../context/SocketContext";
+import { useE2ee } from "../context/E2eeContext";
 import { api, getFullUrl } from "../api/client";
 import { Language, translations } from "../utils/i18n";
 import { useBackLayer } from "../utils/useBackNavigation";
 import { UserAvatar } from "../utils/avatars";
 import { formatLastSeen } from "../utils/presence";
 import { TARGET_LANGUAGES, SOURCE_LANGUAGES, smartTranslate } from "../utils/translate";
+import { decryptAttachmentToBlobUrl, E2eeFileSecret, encryptFileForUpload } from "../utils/e2ee";
 import { ReportModal } from "./ReportModal";
 import { E2EEModal } from "./E2EEModal";
+import { EncryptedAttachment } from "./EncryptedAttachment";
 import { ForwardModal } from "./ForwardModal";
 import { CameraModal } from "./CameraModal";
 import {
@@ -60,6 +63,7 @@ interface ChatAreaProps {
   onStartGroupCall?: (isVideo: boolean) => void;
   onViewProfile?: (user: User) => void;
   onToggleArchive?: (conversationId: string, archived: boolean) => void;
+  onOpenSecuritySettings?: () => void;
   lang?: Language;
 }
 
@@ -73,11 +77,35 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onStartGroupCall,
   onViewProfile,
   onToggleArchive,
+  onOpenSecuritySettings,
   lang = "en",
 }) => {
   const { user } = useAuth();
   const { socket, presenceMap } = useSocket();
+  const {
+    myKeys,
+    cacheVersion,
+    prepareEncryptedMessage,
+    decryptMessageList,
+    decryptSingleMessage,
+    getCachedMessage,
+    getConversationSecurityInfo,
+  } = useE2ee();
   const t = translations[lang];
+
+  const [e2eeInfo, setE2eeInfo] = useState<{
+    active: boolean;
+    safetyNumber: string;
+    myFingerprint: string;
+    algorithm: string;
+    statusLabel: string;
+  }>({
+    active: false,
+    safetyNumber: "Calculating...",
+    myFingerprint: myKeys?.fingerprint || "",
+    algorithm: "ECDH P-256 + AES-256-GCM",
+    statusLabel: "Initializing keys...",
+  });
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState("");
@@ -443,6 +471,31 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   }, [conversation.id]);
 
   useEffect(() => {
+    let cancelled = false;
+    getConversationSecurityInfo(conversation).then((info) => {
+      if (!cancelled) setE2eeInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation, myKeys, cacheVersion, getConversationSecurityInfo]);
+
+  useEffect(() => {
+    if (messages.length > 0) {
+      decryptMessageList(messages, conversation);
+    }
+  }, [messages, conversation, myKeys, cacheVersion, decryptMessageList]);
+
+  const getMessageDisplayText = (m: Message): string => {
+    if (m.deletedAt) return "This message was deleted";
+    if (!m.ciphertext) return m.body || "";
+    const dec = getCachedMessage(m);
+    if (!dec) return "Decrypting...";
+    if (dec.locked) return dec.lockReason || "Encrypted message";
+    return dec.text || "";
+  };
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, typingUsers]);
 
@@ -666,22 +719,79 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
   };
 
-  const sendVoiceNote = async (audioFile: File) => {
-    try {
-      setUploading(true);
-      const uploaded = await api.uploads.upload(audioFile);
-      await api.messages.send({
-        conversationId: conversation.id,
-        body: "🎤 Voice Message",
-        type: "VOICE",
-        attachments: [
+  const sendChatMessagePayload = async (opts: {
+    text?: string;
+    file?: File;
+    type: "TEXT" | "IMAGE" | "VIDEO" | "DOCUMENT" | "VOICE";
+    isViewOnce?: boolean;
+    replyToId?: string;
+  }) => {
+    const canEncrypt = (await prepareEncryptedMessage(conversation, { text: "probe" })).encrypted;
+    let attachmentsPayload:
+      | Array<{ originalName: string; storagePath: string; mimeType: string; sizeBytes: number }>
+      | undefined;
+    let fileSecrets: E2eeFileSecret[] | undefined;
+
+    if (opts.file) {
+      if (canEncrypt) {
+        const { encryptedFile, secret } = await encryptFileForUpload(opts.file);
+        const uploaded = await api.uploads.upload(encryptedFile);
+        fileSecrets = [secret];
+        attachmentsPayload = [
+          {
+            originalName: "Encrypted Media.zenc",
+            storagePath: uploaded.url,
+            mimeType: "application/octet-stream",
+            sizeBytes: uploaded.sizeBytes,
+          },
+        ];
+      } else {
+        const uploaded = await api.uploads.upload(opts.file);
+        attachmentsPayload = [
           {
             originalName: uploaded.originalName,
             storagePath: uploaded.url,
             mimeType: uploaded.mimeType,
             sizeBytes: uploaded.sizeBytes,
           },
-        ],
+        ];
+      }
+    }
+
+    if (canEncrypt) {
+      const enc = await prepareEncryptedMessage(conversation, {
+        text: opts.text,
+        files: fileSecrets,
+      });
+      if (enc.encrypted && enc.ciphertext) {
+        return api.messages.send({
+          conversationId: conversation.id,
+          ciphertext: enc.ciphertext,
+          type: opts.type,
+          isViewOnce: opts.isViewOnce,
+          replyToId: opts.replyToId,
+          attachments: attachmentsPayload,
+        });
+      }
+    }
+
+    return api.messages.send({
+      conversationId: conversation.id,
+      body: opts.text || undefined,
+      type: opts.type,
+      isViewOnce: opts.isViewOnce,
+      replyToId: opts.replyToId,
+      attachments: attachmentsPayload,
+    });
+  };
+
+  const sendVoiceNote = async (audioFile: File) => {
+    try {
+      setUploading(true);
+      await sendChatMessagePayload({
+        text: "🎤 Voice Message",
+        file: audioFile,
+        type: "VOICE",
       });
       loadMessages();
       onConversationUpdated();
@@ -693,20 +803,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleSendPhotoFile = async (file: File, isViewOnce: boolean) => {
-    const uploaded = await api.uploads.upload(file);
-    const res = await api.messages.send({
-      conversationId: conversation.id,
-      body: isViewOnce ? "📷 Photo" : undefined,
+    const res = await sendChatMessagePayload({
+      text: isViewOnce ? "📷 Photo" : undefined,
+      file,
       type: "IMAGE",
       isViewOnce,
-      attachments: [
-        {
-          originalName: uploaded.originalName,
-          storagePath: uploaded.url,
-          mimeType: uploaded.mimeType,
-          sizeBytes: uploaded.sizeBytes,
-        },
-      ],
     });
     if (res.success && res.message) {
       setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
@@ -745,32 +846,19 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         }
       }
 
-      let attachmentsPayload: any = undefined;
       let msgType: "TEXT" | "IMAGE" | "VIDEO" | "DOCUMENT" | "VOICE" = "TEXT";
-
       if (selectedFile) {
-        const uploaded = await api.uploads.upload(selectedFile);
         if (selectedFile.type.startsWith("image/")) msgType = "IMAGE";
         else if (selectedFile.type.startsWith("video/")) msgType = "VIDEO";
         else msgType = "DOCUMENT";
-
-        attachmentsPayload = [
-          {
-            originalName: uploaded.originalName,
-            storagePath: uploaded.url,
-            mimeType: uploaded.mimeType,
-            sizeBytes: uploaded.sizeBytes,
-          },
-        ];
       }
 
-      const res = await api.messages.send({
-        conversationId: conversation.id,
-        body: finalBody || undefined,
+      const res = await sendChatMessagePayload({
+        text: finalBody || undefined,
+        file: selectedFile || undefined,
         type: msgType,
         isViewOnce: msgType === "IMAGE" ? isViewOnceSelected : false,
         replyToId: replyingTo ? replyingTo.id : undefined,
-        attachments: attachmentsPayload,
       });
 
       if (res.success && res.message) {
@@ -804,9 +892,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
     try {
       const res = await api.messages.openViewOnce(m.id);
-      const url = res.attachments?.[0]?.storagePath ? getFullUrl(res.attachments[0].storagePath) : null;
-      if (url) {
-        setViewOnceUrl(url);
+      const att = res.attachments?.[0];
+      if (att?.storagePath) {
+        const rawUrl = getFullUrl(att.storagePath);
+        const dec = getCachedMessage(m) || (m.ciphertext ? await decryptSingleMessage(m, conversation) : null);
+        if (m.ciphertext && dec?.files?.[0]) {
+          const decryptedUrl = await decryptAttachmentToBlobUrl(rawUrl, dec.files[0]);
+          setViewOnceUrl(decryptedUrl);
+        } else {
+          setViewOnceUrl(rawUrl);
+        }
       }
       setMessages((prev) =>
         prev.map((item) =>
@@ -819,9 +914,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleTranslateIncoming = async (m: Message) => {
-    if (!m.body) return;
+    const resolved = getMessageDisplayText(m);
+    if (!resolved) return;
     const tgt = targetLang !== "ORIGINAL" ? targetLang : lang === "hi" ? "hi" : "en";
-    const res = await smartTranslate(m.body, tgt, "auto");
+    const res = await smartTranslate(resolved, tgt, "auto");
     setTranslatedBubbles((prev) => ({ ...prev, [m.id]: res.translatedText }));
     setSelectedMsgId(null);
   };
@@ -830,7 +926,19 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     e.preventDefault();
     if (!editingMessage || !editBody.trim()) return;
     try {
-      const res = await api.messages.edit(editingMessage.id, editBody.trim());
+      const trimmed = editBody.trim();
+      let payload: string | { ciphertext: string } = trimmed;
+      if (editingMessage.ciphertext || e2eeInfo.active) {
+        const existingDec = getCachedMessage(editingMessage);
+        const enc = await prepareEncryptedMessage(conversation, {
+          text: trimmed,
+          files: existingDec?.files,
+        });
+        if (enc.encrypted && enc.ciphertext) {
+          payload = { ciphertext: enc.ciphertext };
+        }
+      }
+      const res = await api.messages.edit(editingMessage.id, payload);
       setMessages((prev) => prev.map((m) => (m.id === editingMessage.id ? res.message : m)));
       setEditingMessage(null);
       setEditBody("");
@@ -928,8 +1036,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     e.stopPropagation();
                     setIsE2EEOpen(true);
                   }}
-                  title="E2EE Protected Session"
-                  className="text-emerald-600 dark:text-emerald-400 shrink-0"
+                  title={e2eeInfo.statusLabel}
+                  className={`shrink-0 ${
+                    e2eeInfo.active
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-500 dark:text-amber-400"
+                  }`}
                 >
                   <Lock className="w-3.5 h-3.5" />
                 </button>
@@ -1163,7 +1275,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       <p className="font-bold text-[10px] opacity-90">
                         {repliedMsg.sender?.displayName || repliedMsg.sender?.username || "Reply"}
                       </p>
-                      <p className="truncate text-[11px]">{repliedMsg.body || "Attachment"}</p>
+                      <p className="truncate text-[11px]">{getMessageDisplayText(repliedMsg) || "Attachment"}</p>
                     </div>
                   )}
 
@@ -1263,79 +1375,47 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     </button>
                   ) : (
                     <>
-                      {m.attachments?.map((att) => {
-                        const isImg = att.mimeType.startsWith("image/");
-                        const isVideo = att.mimeType.startsWith("video/");
-                        const isAudio = att.mimeType.startsWith("audio/") || m.type === "VOICE";
-                        const fileUrl = getFullUrl(att.storagePath);
-
-                        if (isImg) {
-                          return (
-                            <div key={att.id} className="mb-2">
-                              <img
-                                src={fileUrl}
-                                alt={att.originalName}
-                                className="rounded-xl max-h-64 w-auto object-cover cursor-pointer hover:opacity-95 transition-opacity"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setPreviewImageUrl(fileUrl);
-                                }}
-                              />
-                            </div>
-                          );
-                        }
-
-                        if (isVideo) {
-                          return (
-                            <div key={att.id} className="mb-2" onClick={(e) => e.stopPropagation()}>
-                              <video src={fileUrl} controls className="rounded-xl max-h-64 w-full bg-black" />
-                            </div>
-                          );
-                        }
-
-                        if (isAudio) {
-                          return (
-                            <div key={att.id} className="mb-2" onClick={(e) => e.stopPropagation()}>
-                              <audio src={fileUrl} controls className="w-full max-w-[240px] h-10" />
-                            </div>
-                          );
-                        }
+                      {(() => {
+                        const dec = m.ciphertext ? getCachedMessage(m) : null;
+                        const resolvedText = m.ciphertext ? getMessageDisplayText(m) : m.body;
+                        const isLockedMsg = Boolean(m.ciphertext && dec?.locked);
 
                         return (
-                          <div key={att.id} className="mb-2" onClick={(e) => e.stopPropagation()}>
-                            <a
-                              href={fileUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className={`flex items-center space-x-2 p-2.5 rounded-xl border ${
-                                isMe
-                                  ? "bg-black/20 border-white/20 text-white"
-                                  : "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100"
-                              } hover:opacity-90`}
-                            >
-                              <FileText className="w-5 h-5 shrink-0" />
-                              <div className="min-w-0 flex-1 text-xs">
-                                <p className="font-semibold truncate">{att.originalName}</p>
-                                <p className="opacity-75 text-[10px]">
-                                  {(att.sizeBytes / 1024).toFixed(1)} KB
-                                </p>
-                              </div>
-                              <Download className="w-4 h-4 shrink-0 opacity-75" />
-                            </a>
-                          </div>
-                        );
-                      })}
+                          <>
+                            {m.attachments?.map((att, idx) => (
+                              <EncryptedAttachment
+                                key={att.id}
+                                attachment={att}
+                                secret={dec?.files?.[idx]}
+                                messageType={m.type}
+                                isMe={isMe}
+                                onImageClick={(url) => setPreviewImageUrl(url)}
+                              />
+                            ))}
 
-                      {m.body && <p className="whitespace-pre-wrap break-words leading-relaxed">{m.body}</p>}
-                      {translatedBubbles[m.id] && (
-                        <p
-                          className={`mt-1.5 pt-1.5 border-t text-xs italic ${
-                            isMe ? "border-white/20 text-emerald-100" : "border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-300"
-                          }`}
-                        >
-                          {translatedBubbles[m.id]}
-                        </p>
-                      )}
+                            {isLockedMsg ? (
+                              <div className="flex items-center space-x-1.5 text-xs italic opacity-90 py-0.5">
+                                <Lock className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                                <span>{resolvedText}</span>
+                              </div>
+                            ) : resolvedText ? (
+                              <p className="whitespace-pre-wrap break-words leading-relaxed">{resolvedText}</p>
+                            ) : null}
+
+                            {translatedBubbles[m.id] && (
+                              <p
+                                className={`mt-1.5 pt-1.5 border-t text-xs italic ${
+                                  isMe
+                                    ? "border-white/20 text-emerald-100"
+                                    : "border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-300"
+                                }`}
+                              >
+                                {translatedBubbles[m.id]}
+                              </p>
+                            )}
+                          </>
+                        );
+                      })()}
                     </>
                   )}
 
@@ -1344,6 +1424,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       isMe ? "text-emerald-100/90" : "text-slate-400"
                     }`}
                   >
+                    {Boolean(m.ciphertext) && !isDeleted && (
+                      <span title="End-to-End Encrypted" className="inline-flex items-center">
+                        <Lock className="w-2.5 h-2.5 opacity-80" />
+                      </span>
+                    )}
                     {m.editedAt && !isDeleted && <span>(edited)</span>}
                     <span>{formatMsgTime(m.createdAt)}</span>
                     {isMe && !isDeleted && (
@@ -1386,7 +1471,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       <Forward className="w-3 h-3" />
                       <span>Forward</span>
                     </button>
-                    {m.body && !isViewOnce && (
+                    {Boolean(m.body || (m.ciphertext && getCachedMessage(m)?.decrypted && getCachedMessage(m)?.text)) && !isViewOnce && (
                       <button
                         type="button"
                         onClick={() => handleTranslateIncoming(m)}
@@ -1403,7 +1488,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                             type="button"
                             onClick={() => {
                               setEditingMessage(m);
-                              setEditBody(m.body || "");
+                              setEditBody(getMessageDisplayText(m));
                               setSelectedMsgId(null);
                             }}
                             className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-emerald-600 flex items-center space-x-1"
@@ -1468,7 +1553,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 Replying to {replyingTo.sender?.displayName || "Message"}:
               </span>
               <span className="text-slate-600 dark:text-slate-300 ml-1 truncate">
-                {replyingTo.body || "Attachment"}
+                {getMessageDisplayText(replyingTo) || "Attachment"}
               </span>
             </div>
           </div>
@@ -1841,7 +1926,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         />
       )}
 
-      <E2EEModal isOpen={isE2EEOpen} onClose={() => setIsE2EEOpen(false)} peerName={title} />
+      <E2EEModal
+        isOpen={isE2EEOpen}
+        onClose={() => setIsE2EEOpen(false)}
+        peerName={title}
+        isActive={e2eeInfo.active}
+        safetyNumber={e2eeInfo.safetyNumber}
+        myFingerprint={e2eeInfo.myFingerprint}
+        algorithm={e2eeInfo.algorithm}
+        statusLabel={e2eeInfo.statusLabel}
+        onOpenSecuritySettings={onOpenSecuritySettings}
+      />
 
       {isPollModalOpen && (
         <div
@@ -1952,8 +2047,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         isOpen={Boolean(forwardingMsg)}
         onClose={() => setForwardingMsg(null)}
         message={forwardingMsg}
+        previewText={forwardingMsg ? getMessageDisplayText(forwardingMsg) : ""}
         conversations={allConversations.filter((c) => c.id !== conversation.id)}
         onForward={async (targetId, messageText) => {
+          const targetConv = allConversations.find((c) => c.id === targetId);
+          if (targetConv && messageText) {
+            const enc = await prepareEncryptedMessage(targetConv, { text: messageText });
+            if (enc.encrypted && enc.ciphertext) {
+              await api.messages.send({
+                conversationId: targetId,
+                ciphertext: enc.ciphertext,
+                type: "TEXT",
+              });
+              onConversationUpdated();
+              return;
+            }
+          }
           await api.messages.send({
             conversationId: targetId,
             body: messageText,

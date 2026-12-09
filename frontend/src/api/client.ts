@@ -244,6 +244,27 @@ export const api = {
         body: JSON.stringify({ email, code }),
       }),
 
+    updateE2eeKey: (publicKey: string, deviceName?: string) =>
+      request<{ success: boolean; user: User }>("/api/users/me/e2ee-keys", {
+        method: "POST",
+        body: JSON.stringify({ publicKey, deviceName }),
+      }),
+
+    getE2eeBackup: () =>
+      request<{
+        success: boolean;
+        hasBackup: boolean;
+        encryptedBackup: string | null;
+        e2eePublicKey: string | null;
+        e2eeKeyVersion: number;
+      }>("/api/users/me/e2ee-backup"),
+
+    saveE2eeBackup: (encryptedBackup: string) =>
+      request<{ success: boolean; hasBackup: boolean; message: string }>("/api/users/me/e2ee-backup", {
+        method: "POST",
+        body: JSON.stringify({ encryptedBackup }),
+      }),
+
     block: (userId: string) =>
       request<{ success: boolean; message: string }>(`/api/users/${userId}/block`, { method: "POST" }),
 
@@ -310,9 +331,22 @@ export const api = {
       }),
 
     removeMember: (conversationId: string, userId: string) =>
-      request<{ success: boolean; message: string }>(`/api/conversations/${conversationId}/members/${userId}`, {
+      request<{ success: boolean; message: string; e2eeKeyVersion?: number }>(`/api/conversations/${conversationId}/members/${userId}`, {
         method: "DELETE",
       }),
+
+    setGroupKeys: (
+      conversationId: string,
+      keyVersion: number,
+      envelopes: Array<{ userId: string; encryptedGroupKey: string }>
+    ) =>
+      request<{ success: boolean; conversationId: string; e2eeKeyVersion: number; updatedMembers: number }>(
+        `/api/conversations/${conversationId}/e2ee/group-keys`,
+        {
+          method: "POST",
+          body: JSON.stringify({ keyVersion, envelopes }),
+        }
+      ),
   },
 
   messages: {
@@ -325,6 +359,7 @@ export const api = {
     send: (payload: {
       conversationId: string;
       body?: string;
+      ciphertext?: string;
       type?: "TEXT" | "IMAGE" | "VIDEO" | "DOCUMENT" | "VOICE" | "SYSTEM";
       isViewOnce?: boolean;
       replyToId?: string;
@@ -355,10 +390,12 @@ export const api = {
         method: "POST",
       }),
 
-    edit: (messageId: string, body: string) =>
+    edit: (messageId: string, bodyOrPayload: string | { body?: string; ciphertext?: string }) =>
       request<{ success: boolean; message: Message }>(`/api/messages/${messageId}`, {
         method: "PATCH",
-        body: JSON.stringify({ body }),
+        body: JSON.stringify(
+          typeof bodyOrPayload === "string" ? { body: bodyOrPayload } : bodyOrPayload
+        ),
       }),
 
     remove: (messageId: string) =>

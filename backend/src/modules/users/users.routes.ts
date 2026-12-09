@@ -48,6 +48,22 @@ router.post(
   validateBody(z.object({ email: z.string().email(), code: z.string().length(6, "OTP must be 6 digits") })),
   asyncHandler(controller.verifyAndUpdateEmail)
 );
+router.post(
+  "/me/e2ee-keys",
+  validateBody(
+    z.object({
+      publicKey: z.string().min(20).max(4000),
+      deviceName: z.string().max(120).optional(),
+    })
+  ),
+  asyncHandler(controller.updateE2eeKey)
+);
+router.get("/me/e2ee-backup", asyncHandler(controller.getE2eeBackup));
+router.post(
+  "/me/e2ee-backup",
+  validateBody(z.object({ encryptedBackup: z.string().min(20).max(20000) })),
+  asyncHandler(controller.saveE2eeBackup)
+);
 router.post("/:userId/block", asyncHandler(controller.block));
 router.delete("/:userId/block", asyncHandler(controller.unblock));
 router.post(

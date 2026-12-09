@@ -1020,4 +1020,143 @@ describe("India Chat Backend API Tests", () => {
     expect(typeof stateData.aiConfig.configured).toBe("boolean");
     expect(typeof stateData.aiConfig.provider).toBe("string");
   });
+
+  it("17. Zust Talk E2EE - Key Registration, PIN Backup, ECDH Ciphertext, Group Keys & Rotation, and Encrypted Media", async () => {
+    const subtle = globalThis.crypto.subtle;
+    const kp1 = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const kp2 = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const pub1 = JSON.stringify(await subtle.exportKey("jwk", kp1.publicKey));
+    const pub2 = JSON.stringify(await subtle.exportKey("jwk", kp2.publicKey));
+
+    // Register public keys for user1 & user2
+    const r1 = await fetch(`${baseUrl}/api/users/me/e2ee-keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user1Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ publicKey: pub1, deviceName: "Test Browser 1" }),
+    });
+    expect(r1.status).toBe(200);
+    const r1Data = await r1.json();
+    expect(r1Data.user.e2eePublicKey).toContain("P-256");
+
+    const r2 = await fetch(`${baseUrl}/api/users/me/e2ee-keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user2Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ publicKey: pub2, deviceName: "Test Browser 2" }),
+    });
+    expect(r2.status).toBe(200);
+
+    // Save & fetch PIN-protected key backup (server stores only encrypted blob)
+    const fakeBackup = JSON.stringify({ v: 1, iter: 150000, salt: "c2FsdA==", iv: "aXY=", ct: "Y2lwaGVydGV4dA==" });
+    const saveBk = await fetch(`${baseUrl}/api/users/me/e2ee-backup`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user1Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ encryptedBackup: fakeBackup }),
+    });
+    expect(saveBk.status).toBe(200);
+    const getBk = await fetch(`${baseUrl}/api/users/me/e2ee-backup`, {
+      headers: { Authorization: `Bearer ${user1Token}` },
+    });
+    expect(getBk.status).toBe(200);
+    const bkData = await getBk.json();
+    expect(bkData.hasBackup).toBe(true);
+    expect(bkData.encryptedBackup).toBe(fakeBackup);
+
+    // Derive identical shared AES-GCM secret via ECDH + HKDF & exchange encrypted direct message
+    const enc = new TextEncoder();
+    const bits1 = await subtle.deriveBits({ name: "ECDH", public: kp2.publicKey }, kp1.privateKey, 256);
+    const hkdf1 = await subtle.importKey("raw", bits1, "HKDF", false, ["deriveKey"]);
+    const aes1 = await subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: enc.encode(directConvId), info: enc.encode("zust-talk-e2ee-v1") },
+      hkdf1,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const ctBuf = await subtle.encrypt({ name: "AES-GCM", iv }, aes1, enc.encode(JSON.stringify({ t: "Secret Namaste" })));
+    const ciphertextJson = JSON.stringify({
+      v: 1,
+      mode: "DIRECT",
+      alg: "ECDH-P256-AES256GCM",
+      iv: Buffer.from(iv).toString("base64"),
+      ct: Buffer.from(ctBuf).toString("base64"),
+      sId: user1Id,
+      sPub: pub1,
+      rPub: pub2,
+    });
+
+    const sendEnc = await fetch(`${baseUrl}/api/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user1Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ conversationId: directConvId, ciphertext: ciphertextJson, type: "TEXT" }),
+    });
+    expect(sendEnc.status).toBe(201);
+    const sentMsg = (await sendEnc.json()).message;
+    expect(sentMsg.body).toBeNull();
+    expect(sentMsg.ciphertext).toBe(ciphertextJson);
+
+    // Peer (user2) derives same key independently and decrypts message
+    const bits2 = await subtle.deriveBits({ name: "ECDH", public: kp1.publicKey }, kp2.privateKey, 256);
+    const hkdf2 = await subtle.importKey("raw", bits2, "HKDF", false, ["deriveKey"]);
+    const aes2 = await subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: enc.encode(directConvId), info: enc.encode("zust-talk-e2ee-v1") },
+      hkdf2,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    const parsedEnv = JSON.parse(sentMsg.ciphertext);
+    const plainBuf = await subtle.decrypt(
+      { name: "AES-GCM", iv: Buffer.from(parsedEnv.iv, "base64") },
+      aes2,
+      Buffer.from(parsedEnv.ct, "base64")
+    );
+    expect(JSON.parse(new TextDecoder().decode(plainBuf)).t).toBe("Secret Namaste");
+
+    // Encrypted edit keeps body=null & replaces ciphertext
+    const editEnc = await fetch(`${baseUrl}/api/messages/${sentMsg.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${user1Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ciphertext: JSON.stringify({ ...parsedEnv, edited: true }) }),
+    });
+    expect(editEnc.status).toBe(200);
+    expect((await editEnc.json()).message.body).toBeNull();
+
+    // Encrypted attachment upload (.zenc application/octet-stream)
+    const form = new FormData();
+    form.append("file", new Blob([Buffer.from("encrypted-bytes-demo")], { type: "application/octet-stream" }), "secret.zenc");
+    const upRes = await fetch(`${baseUrl}/api/uploads`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user1Token}` },
+      body: form,
+    });
+    expect(upRes.status).toBe(201);
+    expect((await upRes.json()).file.mimeType).toBe("application/octet-stream");
+
+    // Group E2EE key distribution & automatic version rotation when member is removed
+    const grpKeyRes = await fetch(`${baseUrl}/api/conversations/${groupConvId}/e2ee/group-keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user1Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        keyVersion: 1,
+        envelopes: [
+          { userId: user1Id, encryptedGroupKey: JSON.stringify({ v: 1, gv: 1, ct: "u1key" }) },
+          { userId: user2Id, encryptedGroupKey: JSON.stringify({ v: 1, gv: 1, ct: "u2key" }) },
+        ],
+      }),
+    });
+    expect(grpKeyRes.status).toBe(200);
+    expect((await grpKeyRes.json()).updatedMembers).toBe(2);
+
+    const removeRes = await fetch(`${baseUrl}/api/conversations/${groupConvId}/members/${user2Id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${user1Token}` },
+    });
+    expect(removeRes.status).toBe(200);
+    const removeData = await removeRes.json();
+    expect(removeData.e2eeKeyVersion).toBeGreaterThanOrEqual(2);
+
+    // Clean up test E2EE keys/backups for shared DB hygiene
+    await prisma.device.deleteMany({ where: { userId: { in: [user1Id, user2Id] } } });
+  });
 });

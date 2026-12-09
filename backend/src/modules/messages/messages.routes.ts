@@ -22,7 +22,18 @@ router.post("/", validateBody(z.object({
     sizeBytes: z.number().int().positive()
   })).optional()
 }).refine(v => Boolean(v.body || v.ciphertext || (v.attachments && v.attachments.length > 0)) || v.type !== "TEXT", "Message content is required")), asyncHandler(controller.send));
-router.patch("/:messageId", validateBody(z.object({ body: z.string().min(1).max(10000) })), asyncHandler(controller.edit));
+router.patch(
+  "/:messageId",
+  validateBody(
+    z
+      .object({
+        body: z.string().min(1).max(10000).optional(),
+        ciphertext: z.string().min(1).max(20000).optional(),
+      })
+      .refine((v) => Boolean(v.body || v.ciphertext), "Message content is required")
+  ),
+  asyncHandler(controller.edit)
+);
 router.delete("/:messageId", asyncHandler(controller.remove));
 router.post("/:messageId/read", asyncHandler(controller.markRead));
 router.post("/:messageId/view-once", asyncHandler(controller.openViewOnce));

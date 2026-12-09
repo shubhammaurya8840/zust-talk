@@ -14,16 +14,19 @@ const userPublicSelect = {
   socialLinks: true,
   phone: true,
   email: true,
+  e2eePublicKey: true,
+  e2eeKeyVersion: true,
   lastSeenAt: true,
   createdAt: true,
 };
 
-function enrichMembers(conv: any) {
+function enrichMembers(conv: any, viewerId?: string) {
   if (!conv) return conv;
   return {
     ...conv,
     members: (conv.members || []).map((m: any) => ({
       ...m,
+      encryptedGroupKey: viewerId && m.userId !== viewerId ? undefined : m.encryptedGroupKey,
       user: m.user ? { ...m.user, isOnline: isUserOnline(m.user.id) } : m.user,
     })),
   };
@@ -44,7 +47,7 @@ export async function list(req: Request, res: Response) {
     },
     orderBy: { updatedAt: "desc" }
   });
-  res.json({ success: true, conversations: rows.map(enrichMembers) });
+  res.json({ success: true, conversations: rows.map((r) => enrichMembers(r, req.auth!.userId)) });
 }
 
 export async function getById(req: Request, res: Response) {
@@ -58,7 +61,7 @@ export async function getById(req: Request, res: Response) {
     }
   });
   if (!conversation) throw new HttpError(404, "Conversation not found");
-  res.json({ success: true, conversation: enrichMembers(conversation) });
+  res.json({ success: true, conversation: enrichMembers(conversation, req.auth!.userId) });
 }
 
 export async function toggleArchive(req: Request, res: Response) {
@@ -84,12 +87,12 @@ export async function createDirect(req: Request, res: Response) {
     where: { type: ConversationType.DIRECT, AND: [{ members: { some: { userId } } }, { members: { some: { userId: otherId } } }] },
     include: { members: { include: { user: { select: userPublicSelect } } } }
   });
-  if (existing) return res.json({ success: true, conversation: enrichMembers(existing), existing: true });
+  if (existing) return res.json({ success: true, conversation: enrichMembers(existing, userId), existing: true });
   const conversation = await prisma.conversation.create({
     data: { type: ConversationType.DIRECT, members: { create: [{ userId, role: MemberRole.OWNER }, { userId: otherId }] } },
     include: { members: { include: { user: { select: userPublicSelect } } } }
   });
-  res.status(201).json({ success: true, conversation: enrichMembers(conversation) });
+  res.status(201).json({ success: true, conversation: enrichMembers(conversation, userId) });
 }
 
 export async function createGroup(req: Request, res: Response) {
@@ -100,7 +103,7 @@ export async function createGroup(req: Request, res: Response) {
     data: { type: ConversationType.GROUP, title: req.body.title, members: { create: ids.map(id => ({ userId: id, role: id === req.auth!.userId ? MemberRole.OWNER : MemberRole.MEMBER })) } },
     include: { members: { include: { user: { select: userPublicSelect } } } }
   });
-  res.status(201).json({ success: true, conversation: enrichMembers(conversation) });
+  res.status(201).json({ success: true, conversation: enrichMembers(conversation, req.auth!.userId) });
 }
 
 export async function updateGroup(req: Request, res: Response) {
@@ -171,7 +174,79 @@ export async function removeMember(req: Request, res: Response) {
   await prisma.conversationMember.delete({
     where: { conversationId_userId: { conversationId, userId: targetUserId } }
   });
-  res.json({ success: true, message: "Member removed" });
+
+  // Rotate group key version so removed user cannot decrypt future messages
+  const rotated = await prisma.conversation.update({
+    where: { id: conversationId },
+    data: { e2eeKeyVersion: { increment: 1 } },
+    select: { e2eeKeyVersion: true },
+  });
+  await prisma.conversationMember.updateMany({
+    where: { conversationId },
+    data: { encryptedGroupKey: null, groupKeyVersion: 0 },
+  });
+
+  if (io) {
+    io.to(`conversation:${conversationId}`).emit("conversation:e2ee-rotate", {
+      conversationId,
+      e2eeKeyVersion: rotated.e2eeKeyVersion,
+    });
+  }
+
+  res.json({ success: true, message: "Member removed", e2eeKeyVersion: rotated.e2eeKeyVersion });
+}
+
+export async function setGroupKeys(req: Request, res: Response) {
+  const conversationId = req.params.conversationId as string;
+  const callerId = req.auth!.userId;
+  await assertMember(conversationId, callerId);
+
+  const conversation = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    include: { members: { select: { userId: true } } },
+  });
+  if (!conversation || conversation.type !== ConversationType.GROUP) {
+    throw new HttpError(400, "Group keys apply only to group conversations");
+  }
+
+  const keyVersion = Number(req.body.keyVersion);
+  const envelopes = req.body.envelopes as Array<{ userId: string; encryptedGroupKey: string }>;
+  const memberSet = new Set(conversation.members.map((m) => m.userId));
+
+  const validEnvelopes = envelopes.filter((e) => memberSet.has(e.userId));
+  if (validEnvelopes.length === 0) {
+    throw new HttpError(400, "No valid group member key envelopes provided");
+  }
+
+  await prisma.$transaction([
+    prisma.conversation.update({
+      where: { id: conversationId },
+      data: { e2eeKeyVersion: keyVersion },
+    }),
+    ...validEnvelopes.map((env) =>
+      prisma.conversationMember.updateMany({
+        where: { conversationId, userId: env.userId },
+        data: { encryptedGroupKey: env.encryptedGroupKey, groupKeyVersion: keyVersion },
+      })
+    ),
+  ]);
+
+  if (io) {
+    for (const env of validEnvelopes) {
+      io.to(`user:${env.userId}`).emit("conversation:e2ee-updated", {
+        conversationId,
+        e2eeKeyVersion: keyVersion,
+        encryptedGroupKey: env.encryptedGroupKey,
+      });
+    }
+  }
+
+  res.json({
+    success: true,
+    conversationId,
+    e2eeKeyVersion: keyVersion,
+    updatedMembers: validEnvelopes.length,
+  });
 }
 
 export async function sendSecurityAlert(req: Request, res: Response) {

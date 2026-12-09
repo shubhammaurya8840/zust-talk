@@ -873,9 +873,12 @@ export const CallModal: React.FC<CallModalProps> = ({
                 />
                 <span className="text-sm sm:text-base font-bold text-white">{displayName}</span>
               </div>
-              <p className="text-[11px] text-slate-300 font-medium pl-4">
-                {hasVideoMode ? "Video Call" : "Audio Call"}
-                {callStatus === "CONNECTED" ? ` • ${formatDuration(callDuration)}` : ""}
+              <p className="text-[11px] text-slate-300 font-medium pl-4 flex items-center space-x-1.5">
+                <span>
+                  {hasVideoMode ? "Video Call" : "Audio Call"}
+                  {callStatus === "CONNECTED" ? ` • ${formatDuration(callDuration)}` : ""}
+                </span>
+                <span className="text-emerald-400 font-semibold">• 🔒 E2EE</span>
               </p>
             </div>
           </div>
