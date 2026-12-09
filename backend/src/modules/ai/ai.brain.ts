@@ -262,6 +262,84 @@ async function callOpenAiCompatibleProvider(params: {
   return "";
 }
 
+const GEMINI_EXCLUDED_MODEL_RE =
+  /(image|transcribe|tts|embedding|robotics|computer-use|omni|live|aqa|imagen|veo|deep-research|native-audio)/i;
+const DEFAULT_GEMINI_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.7-flash",
+  "gemini-2.5-flash",
+];
+
+let geminiModelsCache: { keyFingerprint: string; models: string[]; expiresAt: number } | null = null;
+
+function fingerprintKey(key: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${key.length}:${(hash >>> 0).toString(16)}`;
+}
+
+export function selectPreferredGeminiModels(
+  rawModels: Array<{ name?: string; supportedGenerationMethods?: string[] }>
+): string[] {
+  const score = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (lower === "gemini-3.8-flash") return 1000;
+    if (lower === "gemini-3.5-flash-lite") return 980;
+    if (lower === "gemini-3.7-flash") return 950;
+    let s = 0;
+    if (lower.startsWith("gemini-4")) s += 900;
+    else if (lower.startsWith("gemini-3.8")) s += 880;
+    else if (lower.startsWith("gemini-3.5")) s += 860;
+    else if (lower.startsWith("gemini-3")) s += 840;
+    else if (lower.startsWith("gemini-2.5")) s += 700;
+    else if (lower.startsWith("gemini-")) s += 500;
+    else if (lower.startsWith("gemma-4")) s += 400;
+    else if (lower.startsWith("gemma-")) s += 300;
+    if (lower.includes("flash")) s += 60;
+    if (lower.includes("lite")) s -= 5;
+    if (lower.includes("preview") || lower.includes("exp")) s -= 15;
+    return s;
+  };
+
+  const candidates = rawModels
+    .filter(
+      (m) =>
+        typeof m?.name === "string" &&
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes("generateContent")
+    )
+    .map((m) => String(m.name).replace(/^models\//, "").trim())
+    .filter((id) => Boolean(id) && /^(gemini|gemma)-/i.test(id) && !GEMINI_EXCLUDED_MODEL_RE.test(id));
+
+  return Array.from(new Set(candidates)).sort((a, b) => score(b) - score(a));
+}
+
+async function discoverGeminiModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { models?: Array<{ name?: string; supportedGenerationMethods?: string[] }> };
+    const preferred = selectPreferredGeminiModels(Array.isArray(data?.models) ? data.models : []);
+    if (preferred.length > 0) {
+      geminiModelsCache = {
+        keyFingerprint: fingerprintKey(apiKey),
+        models: preferred,
+        expiresAt: Date.now() + 30 * 60_000,
+      };
+    }
+    return preferred;
+  } catch {
+    return [];
+  }
+}
+
 async function callGeminiProvider(params: {
   apiKey: string;
   systemPrompt: string;
@@ -269,51 +347,98 @@ async function callGeminiProvider(params: {
   errors: string[];
 }): Promise<string> {
   const { apiKey, systemPrompt, contents, errors } = params;
-  const attempts = [
-    { model: "gemini-2.5-flash", jsonMode: true },
-    { model: "gemini-2.0-flash", jsonMode: true },
-    { model: "gemini-2.5-flash-lite", jsonMode: true },
-    { model: "gemini-2.0-flash", jsonMode: false },
-  ];
-  for (const attempt of attempts) {
-    try {
-      const generationConfig: Record<string, any> = { temperature: 0.4 };
-      if (attempt.jsonMode) generationConfig.responseMimeType = "application/json";
+  const fp = fingerprintKey(apiKey);
+  const hasValidCache = geminiModelsCache && geminiModelsCache.keyFingerprint === fp && geminiModelsCache.expiresAt > Date.now();
+  const queue = hasValidCache ? [...geminiModelsCache!.models] : [...DEFAULT_GEMINI_MODELS];
+  const triedModels = new Set<string>();
+  let discovered = Boolean(hasValidCache);
 
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents,
-            generationConfig,
-          }),
-          signal: AbortSignal.timeout(10_000),
+  while (queue.length > 0 && triedModels.size < 8) {
+    const model = queue.shift()!;
+    if (triedModels.has(model) || GEMINI_EXCLUDED_MODEL_RE.test(model)) continue;
+    triedModels.add(model);
+
+    const isGemma = model.toLowerCase().startsWith("gemma-");
+    const jsonModes = isGemma ? [false] : [true, false];
+
+    for (const jsonMode of jsonModes) {
+      try {
+        const requestBody: Record<string, any> = isGemma
+          ? {
+              contents: contents.map((c, idx) =>
+                idx === 0
+                  ? { ...c, parts: [{ text: `${systemPrompt}\n\nUser request:\n${c.parts[0]?.text || ""}` }] }
+                  : c
+              ),
+            }
+          : {
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents,
+              ...(jsonMode ? { generationConfig: { responseMimeType: "application/json" } } : {}),
+            };
+
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey,
+            },
+            body: JSON.stringify(requestBody),
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
+
+        if (res.ok) {
+          const data = (await res.json()) as any;
+          const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+          if (text) {
+            const prev = geminiModelsCache?.keyFingerprint === fp ? geminiModelsCache.models : [];
+            geminiModelsCache = {
+              keyFingerprint: fp,
+              models: Array.from(new Set([model, ...prev, ...DEFAULT_GEMINI_MODELS])),
+              expiresAt: Date.now() + 30 * 60_000,
+            };
+            return text;
+          }
+          const finishReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason;
+          errors.push(`Google Gemini (${model}) empty (${finishReason || "no text"})`);
+          break;
         }
-      );
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
-        if (text) return text;
-        const finishReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason;
-        errors.push(`Google Gemini (${attempt.model}) empty (${finishReason || "no text"})`);
-        continue;
-      }
-      const errBody = await res.text().catch(() => "");
-      const summary = summarizeHttpError("Google Gemini", res.status, errBody);
-      errors.push(summary);
-      if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(errBody)) {
+
+        const errBody = await res.text().catch(() => "");
+        const summary = summarizeHttpError("Google Gemini", res.status, errBody);
+        errors.push(summary);
+
+        if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(errBody)) {
+          return "";
+        }
+
+        if (res.status === 404) {
+          if (!discovered) {
+            discovered = true;
+            const liveModels = await discoverGeminiModels(apiKey);
+            if (liveModels.length > 0) {
+              // Replace remaining static candidates with live models actually enabled on this API key
+              queue.length = 0;
+              for (const m of liveModels) {
+                if (!triedModels.has(m)) queue.push(m);
+              }
+            }
+          }
+          break; // skip jsonMode=false retry on 404; move to next model
+        }
+
+        // Only fall back from jsonMode=true to jsonMode=false on 400 validation errors
+        if (res.status !== 400) break;
+      } catch (err: any) {
+        errors.push(`Google Gemini: ${err?.name === "TimeoutError" ? "Timeout" : err?.message || "Network error"}`);
         break;
       }
-    } catch (err: any) {
-      errors.push(`Google Gemini: ${err?.name === "TimeoutError" ? "Timeout" : err?.message || "Network error"}`);
     }
   }
+
   return "";
 }
 

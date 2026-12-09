@@ -8,6 +8,7 @@ import {
   buildAlternatingGeminiContents,
   cleanEnvKey,
   parseLlmOutputText,
+  selectPreferredGeminiModels,
 } from "../src/modules/ai/ai.brain";
 
 let server: http.Server;
@@ -1000,6 +1001,15 @@ describe("India Chat Backend API Tests", () => {
     const prose = parseLlmOutputText("Mujhe lagta hai aaj mausam achha rahega.");
     expect(prose?.reply).toBe("Mujhe lagta hai aaj mausam achha rahega.");
     expect(prose?.action.type).toBe("NONE");
+
+    const selectedModels = selectPreferredGeminiModels([
+      { name: "models/gemini-embedding-001", supportedGenerationMethods: ["embedContent"] },
+      { name: "models/gemini-3-pro-image-preview", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemma-4-31b-it", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+    ]);
+    expect(selectedModels).toEqual(["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"]);
 
     const stateRes = await fetch(`${baseUrl}/api/ai/state`, {
       headers: { Authorization: `Bearer ${user1Token}` },
