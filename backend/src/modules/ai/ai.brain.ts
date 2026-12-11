@@ -211,8 +211,13 @@ function summarizeHttpError(providerLabel: string, status: number, bodyText: str
     msg = String(j?.error?.message || j?.message || "");
   } catch {}
   if (!msg) msg = bodyText.replace(/\s+/g, " ").trim();
+  if (status === 503 && /high demand|unavailable|overloaded/i.test(msg)) {
+    msg = "High demand (temporary)";
+  } else if (status === 429) {
+    msg = "Rate limit / quota busy";
+  }
   // Never reflect keys/tokens
-  msg = msg.replace(/(gsk_|AIza|sk-[a-zA-Z0-9_-]{8,})[a-zA-Z0-9_-]*/g, "[REDACTED]").slice(0, 100);
+  msg = msg.replace(/(gsk_|AIza|sk-[a-zA-Z0-9_-]{8,})[a-zA-Z0-9_-]*/g, "[REDACTED]").slice(0, 90);
   return `${providerLabel} HTTP ${status}${msg ? `: ${msg}` : ""}`;
 }
 
@@ -267,11 +272,17 @@ const GEMINI_EXCLUDED_MODEL_RE =
 const DEFAULT_GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
-  "gemini-3.7-flash",
+  "gemma-4-31b-it",
+  "gemma-4-26b-a4b-it",
   "gemini-2.5-flash",
 ];
 
-let geminiModelsCache: { keyFingerprint: string; models: string[]; expiresAt: number } | null = null;
+let geminiModelsCache: {
+  keyFingerprint: string;
+  models: string[];
+  discoveredFromApi: boolean;
+  expiresAt: number;
+} | null = null;
 
 function fingerprintKey(key: string): string {
   let hash = 2166136261;
@@ -331,6 +342,7 @@ async function discoverGeminiModels(apiKey: string): Promise<string[]> {
       geminiModelsCache = {
         keyFingerprint: fingerprintKey(apiKey),
         models: preferred,
+        discoveredFromApi: true,
         expiresAt: Date.now() + 30 * 60_000,
       };
     }
@@ -338,6 +350,56 @@ async function discoverGeminiModels(apiKey: string): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+async function trySingleGeminiModel(params: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>;
+  jsonMode: boolean;
+}): Promise<{ ok: true; text: string } | { ok: false; status: number; errBody: string; transient: boolean; empty?: string }> {
+  const { apiKey, model, systemPrompt, contents, jsonMode } = params;
+  const isGemma = model.toLowerCase().startsWith("gemma-");
+  const requestBody: Record<string, any> = isGemma
+    ? {
+        contents: contents.map((c, idx) =>
+          idx === 0
+            ? { ...c, parts: [{ text: `${systemPrompt}\n\nUser request:\n${c.parts[0]?.text || ""}` }] }
+            : c
+        ),
+      }
+    : {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        ...(jsonMode ? { generationConfig: { responseMimeType: "application/json" } } : {}),
+      };
+
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify(requestBody),
+    signal: AbortSignal.timeout(8_500),
+  });
+
+  if (res.ok) {
+    const data = (await res.json()) as any;
+    const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+    if (text) return { ok: true, text };
+    const finishReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason;
+    return { ok: false, status: 200, errBody: "", transient: false, empty: finishReason || "no text" };
+  }
+
+  const errBody = await res.text().catch(() => "");
+  return {
+    ok: false,
+    status: res.status,
+    errBody,
+    transient: res.status === 503 || res.status === 429,
+  };
 }
 
 async function callGeminiProvider(params: {
@@ -348,10 +410,11 @@ async function callGeminiProvider(params: {
 }): Promise<string> {
   const { apiKey, systemPrompt, contents, errors } = params;
   const fp = fingerprintKey(apiKey);
-  const hasValidCache = geminiModelsCache && geminiModelsCache.keyFingerprint === fp && geminiModelsCache.expiresAt > Date.now();
-  const queue = hasValidCache ? [...geminiModelsCache!.models] : [...DEFAULT_GEMINI_MODELS];
+  const validCache = geminiModelsCache && geminiModelsCache.keyFingerprint === fp && geminiModelsCache.expiresAt > Date.now();
+  const queue = validCache ? [...geminiModelsCache!.models] : [...DEFAULT_GEMINI_MODELS];
   const triedModels = new Set<string>();
-  let discovered = Boolean(hasValidCache);
+  const transient503Models: string[] = [];
+  let discoveredFromApi = Boolean(validCache && geminiModelsCache!.discoveredFromApi);
 
   while (queue.length > 0 && triedModels.size < 8) {
     const model = queue.shift()!;
@@ -363,79 +426,86 @@ async function callGeminiProvider(params: {
 
     for (const jsonMode of jsonModes) {
       try {
-        const requestBody: Record<string, any> = isGemma
-          ? {
-              contents: contents.map((c, idx) =>
-                idx === 0
-                  ? { ...c, parts: [{ text: `${systemPrompt}\n\nUser request:\n${c.parts[0]?.text || ""}` }] }
-                  : c
-              ),
-            }
-          : {
-              systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents,
-              ...(jsonMode ? { generationConfig: { responseMimeType: "application/json" } } : {}),
-            };
+        const attempt = await trySingleGeminiModel({ apiKey, model, systemPrompt, contents, jsonMode });
+        if (attempt.ok) {
+          const prev = geminiModelsCache?.keyFingerprint === fp ? geminiModelsCache.models : [];
+          geminiModelsCache = {
+            keyFingerprint: fp,
+            models: Array.from(new Set([model, ...prev, ...DEFAULT_GEMINI_MODELS])),
+            discoveredFromApi,
+            expiresAt: Date.now() + 30 * 60_000,
+          };
+          return attempt.text;
+        }
 
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": apiKey,
-            },
-            body: JSON.stringify(requestBody),
-            signal: AbortSignal.timeout(10_000),
-          }
-        );
-
-        if (res.ok) {
-          const data = (await res.json()) as any;
-          const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
-          if (text) {
-            const prev = geminiModelsCache?.keyFingerprint === fp ? geminiModelsCache.models : [];
-            geminiModelsCache = {
-              keyFingerprint: fp,
-              models: Array.from(new Set([model, ...prev, ...DEFAULT_GEMINI_MODELS])),
-              expiresAt: Date.now() + 30 * 60_000,
-            };
-            return text;
-          }
-          const finishReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason;
-          errors.push(`Google Gemini (${model}) empty (${finishReason || "no text"})`);
+        if (attempt.empty) {
+          errors.push(`Google Gemini (${model}) empty (${attempt.empty})`);
           break;
         }
 
-        const errBody = await res.text().catch(() => "");
-        const summary = summarizeHttpError("Google Gemini", res.status, errBody);
+        const summary = summarizeHttpError(`Google Gemini (${model})`, attempt.status, attempt.errBody);
         errors.push(summary);
 
-        if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(errBody)) {
+        if (
+          attempt.status === 401 ||
+          attempt.status === 403 ||
+          /API_KEY_INVALID|API key not valid/i.test(attempt.errBody)
+        ) {
           return "";
         }
 
-        if (res.status === 404) {
-          if (!discovered) {
-            discovered = true;
-            const liveModels = await discoverGeminiModels(apiKey);
-            if (liveModels.length > 0) {
-              // Replace remaining static candidates with live models actually enabled on this API key
-              queue.length = 0;
-              for (const m of liveModels) {
-                if (!triedModels.has(m)) queue.push(m);
-              }
-            }
-          }
-          break; // skip jsonMode=false retry on 404; move to next model
+        if (attempt.transient) {
+          if (!transient503Models.includes(model)) transient503Models.push(model);
         }
 
-        // Only fall back from jsonMode=true to jsonMode=false on 400 validation errors
-        if (res.status !== 400) break;
+        if ((attempt.status === 404 || attempt.transient) && !discoveredFromApi) {
+          discoveredFromApi = true;
+          const liveModels = await discoverGeminiModels(apiKey);
+          if (liveModels.length > 0) {
+            if (attempt.status === 404) {
+              // Remove unverified static models on 404 and use exact account-supported models
+              queue.length = 0;
+            }
+            for (const m of liveModels) {
+              if (!triedModels.has(m) && !queue.includes(m)) queue.push(m);
+            }
+          }
+        }
+
+        // Only retry non-JSON mode if the model itself rejected JSON schema with HTTP 400
+        if (attempt.status !== 400) break;
       } catch (err: any) {
-        errors.push(`Google Gemini: ${err?.name === "TimeoutError" ? "Timeout" : err?.message || "Network error"}`);
+        errors.push(
+          `Google Gemini (${model}): ${err?.name === "TimeoutError" ? "Timeout" : err?.message || "Network error"}`
+        );
         break;
       }
+    }
+  }
+
+  // One fast backoff retry if models responded with temporary 503/429 high demand
+  if (transient503Models.length > 0) {
+    await new Promise((r) => setTimeout(r, 700));
+    for (const model of transient503Models.slice(0, 2)) {
+      try {
+        const retry = await trySingleGeminiModel({
+          apiKey,
+          model,
+          systemPrompt,
+          contents,
+          jsonMode: !model.toLowerCase().startsWith("gemma-"),
+        });
+        if (retry.ok) {
+          const prev = geminiModelsCache?.keyFingerprint === fp ? geminiModelsCache.models : [];
+          geminiModelsCache = {
+            keyFingerprint: fp,
+            models: Array.from(new Set([model, ...prev, ...DEFAULT_GEMINI_MODELS])),
+            discoveredFromApi,
+            expiresAt: Date.now() + 30 * 60_000,
+          };
+          return retry.text;
+        }
+      } catch {}
     }
   }
 
